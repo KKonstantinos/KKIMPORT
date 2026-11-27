@@ -107,3 +107,23 @@ ggplot(pred_all, aes(Months_from_baseline, est, colour = SEX, fill = SEX)) +
   facet_wrap(~ TRT, labeller = label_both) +
   labs(x = "Months from baseline", y = "Change in HbA1c from baseline", colour = "Sex", fill = "Sex") +
   theme_minimal()
+
+# ---- 4. Table: treatment effect (group 2 minus group 1) by sex, and interaction ----
+n_sex <- advl %>% group_by(SEX, TRT) %>% summarise(n = n_distinct(LopNr), .groups = "drop") %>%
+  group_by(SEX) %>% summarise(N = paste(n, collapse = " / "))
+db <- f2$b - f1$b; dV <- f1$V + f2$V
+eff_m <- est(X(tt, "Male"),   db, dV)
+eff_f <- est(X(tt, "Female"), db, dV)
+int   <- est(D(tt),           db, dV)
+ci <- function(d) sprintf("%.2f (%.2f, %.2f)", d$est, d$lwr, d$upr)
+
+tab_int <- data.frame(
+  "Description" = paste("Change in HbA1c at", lab),
+  "Male: N" = n_sex$N[n_sex$SEX == "Male"],
+  "Male: treatment effect (95% CI)" = ci(eff_m),
+  "Female: N" = n_sex$N[n_sex$SEX == "Female"],
+  "Female: treatment effect (95% CI)" = ci(eff_f),
+  "Difference, female - male (95% CI)" = ci(int),
+  "P for interaction" = format.pval(int$p, digits = 2, eps = 0.001),
+  check.names = FALSE)
+print(tab_int)
