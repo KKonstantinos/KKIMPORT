@@ -9,6 +9,7 @@ library(ggplot2)
 #  - Outcome: HbA1c itself, with baseline HbA1c included as the time-0 outcome
 #    -> patients with missing baseline OR missing follow-up values still contribute
 #  - Treatment groups constrained equal at baseline (randomization)
+#  - All HbA1c measurements used: baseline period, same-day repeats, all follow-up
 #  - Missing baseline covariates handled with the missing-indicator method
 #    (valid for randomized comparisons) -> no imputation, no patients dropped
 # =============================================================================
@@ -27,24 +28,35 @@ cat_covs <- c(
 # ---- Data -------------------------------------------------------------------
 path <- "/safe/data/APNC/SCARP ACRO-DM/Data/Derived/"
 
-adsl <- read_sas(paste0(path, "adsl.sas7bdat")) %>%
-  zap_labels() %>%
-  select(LopNr, randgrp, N_disp, Sex, bl_hba1c, all_of(covs)) %>%
-  filter(N_disp > 1, !is.na(Sex))
+# Population restriction from the original analysis (patients with N_disp > 1).
+# Set to FALSE to include everyone.
+restrict_ndisp <- TRUE
 
-# Follow-up HbA1c; repeated measurements at the same time are averaged
-visits <- read_sas(paste0(path, "advl.sas7bdat")) %>%
-  transmute(LopNr, randgrp, hba1c,
+adsl_raw <- read_sas(paste0(path, "adsl.sas7bdat")) %>% zap_labels()
+advl_raw <- read_sas(paste0(path, "advl.sas7bdat")) %>% zap_labels()
+
+adsl <- adsl_raw %>%
+  select(LopNr, randgrp, N_disp, Sex, bl_hba1c, all_of(covs))
+if (restrict_ndisp) adsl <- adsl %>% filter(N_disp > 1)
+
+# All HbA1c measurements - nothing averaged, nothing dropped except rows
+# with no HbA1c value or no measurement date (they carry no information).
+# randgrp is taken from adsl (the randomized assignment), so a mismatching
+# randgrp in advl does not drop records.
+meas <- advl_raw %>%
+  transmute(LopNr, hba1c,
             Months_from_baseline = Days_from_baseline / 30.4) %>%
-  filter(!is.na(hba1c), !is.na(Months_from_baseline),
-         Months_from_baseline > 0) %>%        # baseline comes from bl_hba1c below
-  group_by(LopNr, randgrp, Months_from_baseline) %>%
-  summarise(hba1c = mean(hba1c), .groups = "drop")
+  filter(!is.na(hba1c), !is.na(Months_from_baseline))
 
-# Baseline HbA1c as the time-0 observation
-base <- adsl %>%
-  filter(!is.na(bl_hba1c)) %>%
-  transmute(LopNr, randgrp, Months_from_baseline = 0, hba1c = bl_hba1c)
+# Baseline period: every measurement at or before baseline (time <= 0) is used.
+# If a patient has no such measurement in advl, bl_hba1c from adsl is used
+# as the time-0 value instead (avoids counting the same value twice).
+has_base <- meas %>% filter(Months_from_baseline <= 0) %>% distinct(LopNr)
+base_from_adsl <- adsl %>%
+  filter(!is.na(bl_hba1c), !LopNr %in% has_base$LopNr) %>%
+  transmute(LopNr, hba1c = bl_hba1c, Months_from_baseline = 0)
+
+all_meas <- bind_rows(meas, base_from_adsl)
 
 # ---- Missing-indicator method for covariates --------------------------------
 # Numeric: missing values set to the mean + 0/1 indicator "<var>_miss"
@@ -71,26 +83,50 @@ for (v in covs) {
 }
 
 # ---- Analysis dataset -------------------------------------------------------
-advl <- bind_rows(base, visits) %>%
+advl <- all_meas %>%
   inner_join(adsl %>% select(LopNr, randgrp, Sex, all_of(adj_terms)),
-             by = c("LopNr", "randgrp")) %>%
+             by = "LopNr") %>%
   mutate(SEX = factor(Sex, levels = 1:2, labels = c("Male", "Female")),
          TRT = factor(randgrp)) %>%
-  arrange(LopNr, Months_from_baseline)
+  filter(!is.na(SEX), !is.na(TRT)) %>%              # sex/group needed for this analysis
+  arrange(LopNr, Months_from_baseline) %>%
+  # Measurements on the same day are ALL kept: a negligible offset
+  # (0.001 month = ~45 minutes) separates them so the exponential correlation
+  # can be computed; the nugget below models within-day measurement variation.
+  group_by(LopNr, Months_from_baseline) %>%
+  mutate(Months_from_baseline = Months_from_baseline + (row_number() - 1) * 0.001) %>%
+  ungroup()
 
-# Who contributes what
+# ---- Data accounting: what is (not) included and why -------------------------
+acct <- tibble(
+  step = c("HbA1c measurements in advl (non-missing value)",
+           "  ... without a measurement date",
+           "  ... from patients excluded by population (N_disp) or not in adsl",
+           "  ... from patients with missing Sex / randgrp",
+           "Baseline values added from adsl bl_hba1c",
+           "Measurements in analysis"),
+  n = c(sum(!is.na(advl_raw$hba1c)),
+        sum(!is.na(advl_raw$hba1c) & is.na(advl_raw$Days_from_baseline)),
+        sum(!meas$LopNr %in% adsl$LopNr),
+        sum(meas$LopNr %in% adsl$LopNr) + nrow(base_from_adsl) - nrow(advl),
+        nrow(base_from_adsl),
+        nrow(advl)))
+print(acct, width = Inf)
+
 print(advl %>%
         group_by(SEX, TRT) %>%
-        summarise(patients          = n_distinct(LopNr),
-                  with_baseline     = n_distinct(LopNr[Months_from_baseline == 0]),
-                  with_followup     = n_distinct(LopNr[Months_from_baseline > 0]),
-                  observations      = n(),
+        summarise(patients      = n_distinct(LopNr),
+                  with_baseline = n_distinct(LopNr[Months_from_baseline < 0.01]),
+                  with_followup = n_distinct(LopNr[Months_from_baseline >= 0.01]),
+                  observations  = n(),
                   .groups = "drop"))
 
-# ---- Spline basis (lower boundary at 0, so all spline terms are 0 at baseline)
+# ---- Spline basis -----------------------------------------------------------
+# Time is truncated at 0 for the mean curve: all pre-baseline measurements share
+# the baseline mean (the actual times are still used for the correlation).
 bknots <- c(0, max(advl$Months_from_baseline))
 spl <- function(x) setNames(
-  as.data.frame(unclass(ns(x, knots = c(6, 12), Boundary.knots = bknots))[, 1:3]),
+  as.data.frame(unclass(ns(pmax(x, 0), knots = c(6, 12), Boundary.knots = bknots))[, 1:3]),
   c("spl1", "spl2", "spl3"))
 t0 <- 0
 
@@ -111,7 +147,7 @@ print(f)
 
 mod <- lme(f,
            random      = ~ 1 | LopNr,
-           correlation = corExp(form = ~ Months_from_baseline | LopNr),
+           correlation = corExp(form = ~ Months_from_baseline | LopNr, nugget = TRUE),
            method      = "REML", data = advl,
            control     = lmeControl(opt = "optim", maxIter = 200, msMaxIter = 200))
 
