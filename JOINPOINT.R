@@ -4,50 +4,52 @@ jp_ci_plot <- function(data, k = 1, B = 1000,
                        cols = c("#396742", "#D62728", "#1F77B4", "#FF7F0E")) {
 
   yrs <- data[[year]]; n <- data[[pop]]; y <- data[[events]]; K <- length(yrs)
+  ends <- function(J) c(1, sapply(J, function(j) max(which(yrs <= j))), K)
 
-  # Fitted curve for any number of joinpoints
-  curve <- function(f) {
-    b <- unlist(f$Coef); J <- sort(unlist(f$Joinpoints))[1:k]
-    eta <- b[1] + yrs * b[2]
-    for (j in seq_len(k)) eta <- eta + pmax(yrs - J[j], 0) * b[2 + j]
-    list(pred = plogis(eta) * scale, J = J)
-  }
-  # Segment end indices: first year, last year before each joinpoint, last year
-  ends   <- function(J) c(1, sapply(J, function(j) max(which(yrs <= j))), K)
-  slopes <- function(pred, J) { e <- ends(J); diff(pred[e]) / diff(yrs[e]) }
-
-  # Original fit
+  ## 1. Joinpoints from ljr
   fit <- ljrk(k = k, y = y, n = n, tm = yrs)
-  est <- curve(fit)
-  p_hat <- est$pred / scale
+  J   <- sort(unlist(fit$Joinpoints))[1:k]
 
-  # Parametric bootstrap (joinpoints re-estimated each time)
-  boot <- replicate(B, tryCatch({
-    f  <- ljrk(k = k, y = rbinom(K, n, p_hat), n = n, tm = yrs)
-    cv <- curve(f)
-    c(cv$pred, slopes(cv$pred, cv$J), cv$J)
-  }, error = function(e) rep(NA_real_, K + 2 * k + 1)))
+  ## 2. Logistic model with joinpoints fixed (quasibinomial handles overdispersion)
+  H <- matrix(sapply(J, function(j) pmax(yrs - j, 0)), ncol = k,
+              dimnames = list(NULL, paste0("h", 1:k)))
+  d <- data.frame(y = y, n = n, yrs = yrs, H)
+  g <- glm(reformulate(c("yrs", colnames(H)), "cbind(y, n - y)"),
+           family = quasibinomial, data = d)
 
-  q <- function(rows) t(apply(boot[rows, , drop = FALSE], 1, quantile,
-                              c(.025, .975), na.rm = TRUE))
-  band <- q(1:K); s_ci <- q(K + 1:(k + 1)); j_ci <- q(K + k + 1 + 1:k)
+  pr   <- predict(g, se.fit = TRUE)                       # logit scale
+  pred <- plogis(pr$fit) * scale
+  lwr  <- plogis(pr$fit - 1.96 * pr$se.fit) * scale
+  upr  <- plogis(pr$fit + 1.96 * pr$se.fit) * scale
 
-  # Tables
-  e  <- ends(est$J)
-  sl <- slopes(est$pred, est$J)
+  ## 3. Slope CIs: simulate coefficients from the fitted model
+  e      <- ends(J)
+  sl_fun <- function(p) diff(p[e]) / diff(yrs[e])
+  sl     <- sl_fun(pred)
+  Xm     <- model.matrix(g)
+  sims   <- MASS::mvrnorm(B, coef(g), vcov(g))
+  sl_sim <- apply(sims, 1, function(b) sl_fun(plogis(drop(Xm %*% b)) * scale))
+  s_ci   <- t(apply(matrix(sl_sim, nrow = k + 1), 1, quantile, c(.025, .975)))
+
+  ## 4. Joinpoint CIs: parametric bootstrap of ljrk
+  jb <- replicate(B, tryCatch(
+    sort(unlist(ljrk(k = k, y = rbinom(K, n, pred / scale), n = n, tm = yrs)$Joinpoints))[1:k],
+    error = function(e) rep(NA_real_, k)))
+  j_ci <- t(apply(matrix(jb, nrow = k), 1, quantile, c(.025, .975), na.rm = TRUE))
+
+  ## Tables
   slope_tab <- data.frame(start = yrs[head(e, -1)], end = yrs[e[-1]],
                           change_per_year = sl, lwr = s_ci[, 1], upr = s_ci[, 2])
-  jp_tab <- data.frame(joinpoint = est$J, lwr = j_ci[, 1], upr = j_ci[, 2])
+  jp_tab <- data.frame(joinpoint = J, lwr = j_ci[, 1], upr = j_ci[, 2])
 
-  # Plot
+  ## Plot
   seg <- data.frame(x = yrs[head(e, -1)], xend = yrs[e[-1]],
-                    y = est$pred[head(e, -1)], yend = est$pred[e[-1]])
-  seg$lab <- factor(sprintf("%g–%g: %.2f (95%% CI %.2f to %.2f)",
-                            seg$x, seg$xend, sl, s_ci[, 1], s_ci[, 2]))
-  seg$lab <- factor(seg$lab, levels = seg$lab)
+                    y = pred[head(e, -1)], yend = pred[e[-1]])
+  labs_txt <- sprintf("%g–%g: %.2f (95%% CI %.2f to %.2f)",
+                      seg$x, seg$xend, sl, s_ci[, 1], s_ci[, 2])
+  seg$lab <- factor(labs_txt, levels = labs_txt)
 
-  pd <- data.frame(yr = yrs, obs = data[[obs]], pred = est$pred,
-                   lwr = band[, 1], upr = band[, 2])
+  pd <- data.frame(yr = yrs, obs = data[[obs]], pred = pred, lwr = lwr, upr = upr)
 
   p <- ggplot(pd, aes(x = yr)) +
     geom_ribbon(aes(ymin = lwr, ymax = upr), fill = "grey70", alpha = 0.4) +
@@ -58,19 +60,12 @@ jp_ci_plot <- function(data, k = 1, B = 1000,
     scale_x_continuous(breaks = seq(min(yrs), max(yrs), by = 5)) +
     labs(x = "Year", y = "Incidence per 100,000 Swedish inhabitants",
          caption = paste0("Joinpoint(s): ",
-                          paste(sprintf("%.1f (95%% CI %.1f–%.1f)",
-                                        jp_tab$joinpoint, jp_tab$lwr, jp_tab$upr),
+                          paste(sprintf("%.1f (95%% CI %.1f–%.1f)", J, j_ci[, 1], j_ci[, 2]),
                                 collapse = "; "),
-                          ". Shaded area: 95% bootstrap CI.")) +
+                          ". Shaded area: 95% CI for the fitted trend.")) +
     theme(legend.position = "bottom", legend.direction = "vertical")
 
-  list(plot = p, slopes = slope_tab, joinpoints = jp_tab, data = pd, fit = fit)
+  list(plot = p, slopes = slope_tab, joinpoints = jp_tab, data = pd, fit = fit, glm = g)
 }
 
-
-                                Inc.adj <- read.csv(".../Incidence_ageadg2_.csv") %>% filter(Group == "Total_CM1")
-
-res <- jp_ci_plot(Inc.adj, k = 2, B = 1000)
-res$plot         # figure with CI band and slope CIs in the legend
-res$slopes       # table: change per year + 95% CI per segment
-res$joinpoints   # joinpoint years + 95% CI
+    
