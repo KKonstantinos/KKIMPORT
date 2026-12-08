@@ -194,3 +194,79 @@ toc()
 
 write.csv(all_res, paste0(out_dir, "Table3_2_LYL_by_age_cutoff.csv"), row.names = FALSE)
 print(all_res)
+
+
+
+# Excess lifetime years lost: figure per cutoff + CI table
+# Expects columns: group (female/male/overall), comparison, cutoff,
+#                  total_lyl, total_lyl_left, total_lyl_right
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+# ---- Load data (edit) -------------------------------------------------------
+# df <- readr::read_csv("lyl_results.csv")
+# df <- readRDS("lyl_results.rds")
+
+# ---- Settings ---------------------------------------------------------------
+show_ci  <- FALSE   # TRUE = add CI error bars to the figure
+n_digits <- 1       # decimals in the table
+
+# ---- Prepare ----------------------------------------------------------------
+df <- df %>%
+  mutate(
+    group = tolower(trimws(group)),
+    group = factor(group, levels = c("female", "male", "overall"),
+                   labels = c("Female", "Male", "Overall")),
+    # keep comparisons in data order, first one at the top of the plot
+    comparison = factor(comparison, levels = rev(unique(comparison))),
+    cutoff = factor(cutoff, levels = unique(cutoff))
+  )
+
+# ---- Figure -----------------------------------------------------------------
+p <- ggplot(df, aes(x = total_lyl, y = comparison, fill = group)) +
+  geom_col(position = position_dodge(width = 0.9), width = 0.9,
+           colour = "black", linewidth = 0.3) +
+  facet_wrap(~ cutoff, labeller = label_both) +
+  scale_fill_manual(values = c(Female = "#386641", Male = "#641220",
+                               Overall = "#9FB8B8"),
+                    breaks = c("Female", "Male", "Overall"),
+                    name = "Group") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Excess lifetime years lost (years)", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom",
+        panel.grid.major.y = element_blank(),
+        strip.text = element_text(face = "bold"),
+        panel.spacing = unit(1.5, "lines"))
+
+if (show_ci) {
+  p <- p + geom_errorbar(aes(xmin = total_lyl_left, xmax = total_lyl_right),
+                         position = position_dodge(width = 0.9),
+                         width = 0.3, linewidth = 0.4)
+}
+
+print(p)
+ggsave("lyl_by_cutoff.png", p, width = 10, height = 7, dpi = 300)
+ggsave("lyl_by_cutoff.pdf", p, width = 10, height = 7)
+
+# ---- Table: estimate (95% CI) -----------------------------------------------
+fmt <- function(x) formatC(x, format = "f", digits = n_digits)
+
+tab <- df %>%
+  mutate(value = paste0(fmt(total_lyl), " (", fmt(total_lyl_left),
+                        ", ", fmt(total_lyl_right), ")")) %>%
+  select(cutoff, comparison, group, value) %>%
+  mutate(comparison = factor(comparison, levels = rev(levels(comparison)))) %>%
+  arrange(cutoff, comparison, group) %>%
+  pivot_wider(names_from = group, values_from = value) %>%
+  rename(Cutoff = cutoff, Comparison = comparison)
+
+print(tab, n = Inf)
+write.csv(tab, "lyl_table_ci.csv", row.names = FALSE, fileEncoding = "UTF-8")
+
+# Optional Word table (needs flextable + officer):
+# library(flextable)
+# ft <- flextable(tab) |> merge_v(j = "Cutoff") |> autofit()
+# save_as_docx(ft, path = "lyl_table_ci.docx")
