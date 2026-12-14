@@ -13,3 +13,6 @@ pr <- predict(fit2, newdata = newd, conditional = TRUE,
 base_pred <- bind_cols(newd, as.data.frame(pr)) %>%
   filter(Months_from_baseline == 0, is.na(bmi)) %>%
   select(LopNr, randgrp, fit, lwr, upr)
+
+confint(emmeans(fit2, ~ randgrp, at = list(Months_from_baseline = 0)))
+
