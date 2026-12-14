@@ -1,28 +1,15 @@
-library(dplyr)
-library(mmrm)
+miss <- adsl %>%
+  filter(N_disp > 1, is.na(bl_bmi)) %>%
+  transmute(LopNr, randgrp = factor(randgrp),
+            Months_from_baseline = 0, bmi = NA_real_)
 
-d <- advl3 %>%                       # long data, one row per visit, incl. month 0
-  filter(!is.na(bmi)) %>%
-  mutate(id_f = factor(lopnr))
+newd <- bind_rows(d, miss) %>%
+  mutate(id_f = factor(LopNr, levels = levels(d$id_f))) %>%
+  filter(!is.na(id_f))            # patients must have at least one follow-up value
 
-fit <- mmrm(bmi ~ months_from_baseline + sp_exp(months_from_baseline | id_f),
-            data = d, method = "Kenward-Roger")
+pr <- predict(fit2, newdata = newd, conditional = TRUE,
+              interval = "prediction", level = 0.95)
 
-# Estimate + 95% CI for any linear combination of coefficients
-est <- function(L, label) {
-  r <- df_1d(fit, L)
-  tibble(term = label, estimate = r$est,
-         lower = r$est - qt(0.975, r$df) * r$se,
-         upper = r$est + qt(0.975, r$df) * r$se,
-         p = r$p_val)
-}
-
-bind_rows(
-  est(c(1, 0),  "BMI at baseline"),
-  est(c(1, 6),  "BMI at 6 months"),
-  est(c(1, 12), "BMI at 12 months"),
-  est(c(1, 24), "BMI at 24 months"),
-  est(c(0, 6),  "Change at 6 months"),
-  est(c(0, 12), "Change at 12 months"),
-  est(c(0, 24), "Change at 24 months")
-)
+base_pred <- bind_cols(newd, as.data.frame(pr)) %>%
+  filter(Months_from_baseline == 0, is.na(bmi)) %>%
+  select(LopNr, randgrp, fit, lwr, upr)
